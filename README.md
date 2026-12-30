@@ -284,6 +284,8 @@ Restart the proxy after you change `.env` or the code. The proxy writes its log 
 
 An explicit `stop` writes a task-specific pause marker under `data\watchdog-pauses` before stopping the proxy and any in-flight watchdog task. Scheduled watchdog checks then leave that task stopped, including after a port change. Explicit `start` or `restart` clears its marker. Other task names have independent markers. This pauses watchdog recovery; it does not disable the proxy task's existing logon trigger.
 
+The proxy raises itself to above normal priority when it starts. Task Scheduler starts tasks at below normal, and a busy machine could then delay a dictation: with four busy processes on the same two cores, the slowest of 50 test requests took 5.1 s in the proxy at below normal and 3.9 ms at above normal.
+
 `install-autostart.ps1 -Watchdog` also registers a second task that calls `/health` every 5 minutes. It only looks at `status`, so a route without a key never triggers a restart. If the proxy task isn't running, the watchdog starts it and waits up to 60 seconds for `/health`. If the task is running but the proxy doesn't answer or reports `degraded`, the watchdog waits for 3 failed checks in a row, which is 15 minutes, then ends and starts the task. It restarts at most once every 30 minutes and shows at most one notification an hour. It keeps its counters in `data\watchdog.json` and logs to `data\watchdog.log`. `uninstall-autostart.ps1` removes both tasks.
 
 The proxy shows a Windows notification in these cases:
@@ -322,6 +324,7 @@ When a request fails, Spokenly shows the proxy's error. The proxy never retries 
 proxy/
   app.py          endpoints, request logging, config reload, keep-warm
   backends.py     OpenRouter, AssemblyAI and Azure clients with pooled connections
+  priority.py     process priority on Windows
   translate.py    converts requests and responses between OpenAI and provider formats
   audio.py        format detection, WAV details, FLAC encoding
   notify.py       Windows notifications
