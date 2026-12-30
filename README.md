@@ -88,9 +88,9 @@ Add a custom OpenAI-compatible transcription provider in Spokenly with these val
 2. The route in `config.yaml` names the backend and the provider options.
 3. The proxy re-encodes WAV to FLAC in about 10 ms and uploads it as a raw file.
 4. The transcript goes back to Spokenly in the format it asked for. The proxy supports `json`, `text`, `verbose_json`, `srt` and `vtt`.
-5. The proxy logs the request in a worker thread. If the log write fails, Spokenly still gets the transcript. For OpenRouter requests it also fetches OpenRouter's own latency figure in the background, so you can separate model time from network time.
+5. The proxy sends the transcript first and then logs the request in a worker thread, so a slow or failed log write does not affect Spokenly. For OpenRouter requests it also fetches OpenRouter's own latency figure in the background, so you can separate model time from network time.
 
-The request log's `processing_ms` column measures processing before the SQLite write. `stats.py` labels it `pre-log`. Logs from older versions called it `total_latency_ms`; the proxy renames it on startup. Successful transcriptions and handled provider errors also return `Server-Timing`: `db` measures the awaited logging call, and `handler` includes it through response construction. Neither measures delivery to Spokenly. For `verbose_json`, language comes from the provider when available, otherwise the single language sent upstream, including native route overrides. An unknown language or multiple candidate languages stay `null`.
+The request log's `processing_ms` column measures processing before the SQLite write. `stats.py` labels it `pre-log`. Logs from older versions called it `total_latency_ms`; the proxy renames it on startup. Successful transcriptions and handled provider errors also return `Server-Timing`, where `handler` measures the time up to response construction. It includes neither delivery to Spokenly nor the log write, whose duration is in `proxy.log`. For `verbose_json`, language comes from the provider when available, otherwise the single language sent upstream, including native route overrides. An unknown language or multiple candidate languages stay `null`.
 
 ## Benchmarks
 

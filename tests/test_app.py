@@ -33,7 +33,7 @@ def test_verbose_language_prefers_provider_and_keeps_unknown_null(cfg, provider_
 
 @pytest.mark.parametrize("provider_status", [200, 502])
 @pytest.mark.parametrize("log_fails", [False, True])
-def test_server_timing_includes_waited_logging_and_preserves_result(cfg, monkeypatch, provider_status, log_fails):
+def test_logging_does_not_delay_or_change_the_result(cfg, monkeypatch, provider_status, log_fails):
     cfg["notifications"]["enabled"] = False
     clock = SimpleNamespace(now=0.0)
     monkeypatch.setattr(app_module, "time", SimpleNamespace(perf_counter=lambda: clock.now, monotonic=time.monotonic))
@@ -67,9 +67,57 @@ def test_server_timing_includes_waited_logging_and_preserves_result(cfg, monkeyp
         assert response.json() == {"text": "Zyntrabox"}
     else:
         assert response.json()["error"]["message"] == "synthetic upstream failure"
-    assert response.headers["Server-Timing"] == "db;dur=300.0, handler;dur=325.0"
+    assert response.headers["Server-Timing"] == "handler;dur=25.0"
     assert len(writes) == 1
     assert writes[0]["processing_ms"] == 25.0
+
+
+def test_response_is_sent_before_the_log_write(cfg, monkeypatch):
+    cfg["notifications"]["enabled"] = False
+    events = []
+    original_insert = RequestLog.insert
+    monkeypatch.setattr(RequestLog, "insert", lambda db, row: events.append("logged") or original_insert(db, row))
+
+    class Backend:
+        async def transcribe(self, *args, **kwargs):
+            return {"text": "Zyntrabox", "provider_model": "synthetic", "provider_latency_ms": 25}
+
+        async def aclose(self):
+            pass
+
+    app = create_app(cfg, backends={"openrouter": Backend()})
+
+    async def recording_app(scope, receive, send):
+        async def recording_send(message):
+            if message["type"] == "http.response.body" and message.get("body"):
+                events.append("sent")
+            await send(message)
+        await app(scope, receive, recording_send if scope["type"] == "http" else send)
+
+    with TestClient(recording_app, base_url="http://127.0.0.1:18765") as client:
+        client.post("/v1/audio/transcriptions", data={"model": "gpt"},
+                    files={"file": ("synthetic.wav", make_wav(), "audio/wav")})
+    assert events == ["sent", "logged"]
+
+
+@pytest.mark.parametrize("name,audio,encoded", [("a.wav", make_wav(), 1), ("a.ogg", b"OggS" + bytes(100), 0)])
+def test_only_audio_that_is_re_encoded_uses_a_thread(cfg, monkeypatch, name, audio, encoded):
+    cfg["upload"] = {"flac": True}
+    calls = []
+    original = app_module.prepare_upload
+    monkeypatch.setattr(app_module, "prepare_upload", lambda *a: calls.append(a[1]) or original(*a))
+
+    class Backend:
+        async def transcribe(self, *args, **kwargs):
+            return {"text": "Zyntrabox", "provider_model": "synthetic", "provider_latency_ms": 25}
+
+        async def aclose(self):
+            pass
+
+    with TestClient(create_app(cfg, backends={"openrouter": Backend()}), base_url="http://127.0.0.1:18765") as client:
+        assert client.post("/v1/audio/transcriptions", data={"model": "gpt"},
+                           files={"file": (name, audio, "audio/wav")}).status_code == 200
+    assert len(calls) == encoded
 
 
 @pytest.mark.parametrize("headers", [

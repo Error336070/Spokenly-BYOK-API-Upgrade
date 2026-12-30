@@ -13,9 +13,10 @@ from pathlib import Path
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
+from starlette.background import BackgroundTask
 
 from . import failed as failed_clips
-from .audio import audio_info, prepare_upload, sniff_format
+from .audio import audio_info, needs_encoding, prepare_upload, sniff_format
 from .backends import BackendError, build_backends
 from .config import env, load_config
 from .notify import Notifier
@@ -47,9 +48,10 @@ def _ms(since: float) -> float:
     return round((time.perf_counter() - since) * 1000, 1)
 
 
-def _timed_response(response: Response, since: float, db_ms: float) -> Response:
-    """Expose awaited logging and handler time, excluding response delivery, without another DB write."""
-    response.headers["Server-Timing"] = f"db;dur={db_ms:.1f}, handler;dur={_ms(since):.1f}"
+def _finish(response: Response, since: float, record) -> Response:
+    """Expose handler time, excluding response delivery, and log the request once the response is sent."""
+    response.headers["Server-Timing"] = f"handler;dur={_ms(since):.1f}"
+    response.background = BackgroundTask(record)
     return response
 
 
@@ -393,7 +395,9 @@ def create_app(cfg: dict, backends: dict | None = None, config_path: Path | None
             failed_metadata["retry_attempt"] = retry_attempt
         try:
             t_enc = time.perf_counter()
-            send_audio, send_fmt = await asyncio.to_thread(prepare_upload, audio, fmt, settings)
+            send_audio, send_fmt = audio, fmt
+            if needs_encoding(fmt, settings):  # a busy machine can delay the thread, so skip it for audio sent as is
+                send_audio, send_fmt = await asyncio.to_thread(prepare_upload, audio, fmt, settings)
             row.update(sent_format=send_fmt, sent_bytes=len(send_audio), encode_ms=_ms(t_enc))
             if backend is None:
                 raise BackendError(f"backend '{route['backend']}' for route '{route_name}' is not "
@@ -401,20 +405,24 @@ def create_app(cfg: dict, backends: dict | None = None, config_path: Path | None
             result = await backend.transcribe(send_audio, send_fmt, route, language,
                                               audio_duration_s=row["audio_duration_s"], request_cfg=settings)
         except Exception as e:
-            if not isinstance(e, BackendError):
+            error = e
+            if not isinstance(error, BackendError):
                 log.exception("unexpected error in route %s", route_name)
-                e = BackendError(f"Dictation Proxy internal error: {type(e).__name__}: {e}", 500, repr(e))
+                error = BackendError(f"Dictation Proxy internal error: {type(e).__name__}: {e}", 500, repr(e))
             row["clip_path"] = await save_clip(audio, fmt, settings, failed_metadata)
-            row.update(status="error", http_status=e.status, error=e.detail, processing_ms=_ms(t0),
-                       new_connection=e.new_connection)
-            t_db = time.perf_counter()
-            await db_write(app.state.db.insert, row)
-            db_ms = _ms(t_db)
-            notifier.error(route_name, str(e), getattr(e, "upstream_status", None), route["backend"])
-            log.error("route %s failed after %.0f ms processing, %.0f ms logging: %s | %s",
-                      route_name, row["processing_ms"], db_ms, e, e.detail)
-            kind = {504: "timeout", 501: "not_implemented", 500: "internal_error"}.get(e.status, "upstream_error")
-            return _timed_response(error_response(e.status, str(e), kind), t0, db_ms)
+            row.update(status="error", http_status=error.status, error=error.detail, processing_ms=_ms(t0),
+                       new_connection=error.new_connection)
+
+            async def record_error():
+                t_db = time.perf_counter()
+                await db_write(app.state.db.insert, row)
+                db_ms = _ms(t_db)
+                notifier.error(route_name, str(error), error.upstream_status, route["backend"])
+                log.error("route %s failed after %.0f ms processing, %.0f ms logging: %s | %s",
+                          route_name, row["processing_ms"], db_ms, error, error.detail)
+
+            kind = {504: "timeout", 501: "not_implemented", 500: "internal_error"}.get(error.status, "upstream_error")
+            return _finish(error_response(error.status, str(error), kind), t0, record_error)
 
         duration = row["audio_duration_s"] or result.get("seconds")
         row.update(
@@ -428,19 +436,20 @@ def create_app(cfg: dict, backends: dict | None = None, config_path: Path | None
         if not result["text"] and (duration or 0) > 2:
             row["clip_path"] = await save_clip(audio, fmt, settings, failed_metadata)
         row["processing_ms"] = _ms(t0)
-        t_db = time.perf_counter()
-        row_id = await db_write(app.state.db.insert, row)
-        db_ms = _ms(t_db)
-        notifier.success()
-        log.info("%s/%s %.1fs audio, read %.0f ms, provider %.0f ms, processing %.0f ms, logging %.0f ms, cost %s: %s",
-                 route_name, route["backend"], duration or 0, upload_read_ms, row["provider_latency_ms"],
-                 row["processing_ms"], db_ms, row["cost"], result["text"][:120])
 
-        if row_id is not None and row["generation_id"] and hasattr(backend, "generation"):
-            spawn(fetch_generation_stats(backend, row_id, row["generation_id"], settings))
+        async def record_success():
+            t_db = time.perf_counter()
+            row_id = await db_write(app.state.db.insert, row)
+            db_ms = _ms(t_db)
+            notifier.success()
+            log.info("%s/%s %.1fs audio, read %.0f ms, provider %.0f ms, processing %.0f ms, logging %.0f ms, "
+                     "cost %s: %s", route_name, route["backend"], duration or 0, upload_read_ms,
+                     row["provider_latency_ms"], row["processing_ms"], db_ms, row["cost"], result["text"][:120])
+            if row_id is not None and row["generation_id"] and hasattr(backend, "generation"):
+                spawn(fetch_generation_stats(backend, row_id, row["generation_id"], settings))
 
         body, media_type = format_response(result["text"], str(fields.get("response_format") or ""),
                                            duration, result.get("language"))
-        return _timed_response(Response(body, media_type=media_type), t0, db_ms)
+        return _finish(Response(body, media_type=media_type), t0, record_success)
 
     return app

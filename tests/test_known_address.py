@@ -121,3 +121,11 @@ def test_prepare_looks_up_the_active_native_host(cfg, monkeypatch):
     cfg["routes"]["assembly"]["backend"] = "native"
     assert asyncio.run(run(NativeBackend(cfg, {"assemblyai": "k"}))) == {"sync.eu.assemblyai.com": "192.0.2.7"}
     assert asyncio.run(run(NativeBackend(cfg, {}))) == {}
+
+
+def test_send_window_check_never_raises():
+    class ClosedStream:
+        def get_extra_info(self, name):
+            raise RuntimeError("Zyntrabox")
+
+    assert connections.send_window(httpx.Response(200, extensions={"network_stream": ClosedStream()})) is None

@@ -106,15 +106,17 @@ def make_transport(network: KnownAddressBackend) -> httpx.AsyncBaseTransport | N
 def send_window(response: httpx.Response) -> int | None:
     """Bytes Windows would send on this connection before waiting for an acknowledgement; None if unknown."""
     stream = response.extensions.get("network_stream")
-    sock = stream.get_extra_info("socket") if stream is not None else None
-    if sock is None or sys.platform != "win32":
+    if stream is None or sys.platform != "win32":
         return None
     version, info, size = ctypes.c_ulong(0), ctypes.create_string_buffer(256), ctypes.c_ulong()
     try:
+        sock = stream.get_extra_info("socket")
+        if sock is None:
+            return None
         failed = ctypes.WinDLL("ws2_32").WSAIoctl(
             ctypes.c_size_t(sock.fileno()), ctypes.c_ulong(_SIO_TCP_INFO), ctypes.byref(version),
             ctypes.sizeof(version), info, ctypes.sizeof(info), ctypes.byref(size), None, None)
-    except OSError:
+    except Exception:  # only a hint: a closed or unusual socket must not fail a finished dictation
         return None
     # TCP_INFO_v0: State, Mss, ConnectionTimeMs, TimestampsEnabled, RttUs, MinRttUs, BytesInFlight, Cwnd
     return None if failed or size.value < 40 else struct.unpack_from("<IIQB3xIIII", info)[7]
