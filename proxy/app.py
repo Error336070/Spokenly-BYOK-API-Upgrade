@@ -251,6 +251,9 @@ def create_app(cfg: dict, backends: dict | None = None, config_path: Path | None
         warn_unready(cfg["routes"], app.state.backends)
         app.state.db = await asyncio.to_thread(RequestLog, cfg["logging"]["db_path"])
         app.state.notifier = notifier
+        for b in app.state.backends.values():
+            if hasattr(b, "prepare"):
+                spawn(b.prepare())
         spawn(periodic_cleanup(), loop=True)
         spawn(keep_warm(), loop=True)
         spawn(check_credit(), loop=True)

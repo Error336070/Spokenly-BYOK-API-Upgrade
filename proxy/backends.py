@@ -7,6 +7,7 @@ import time
 
 import httpx
 
+from .connections import LIMITS, KnownAddressBackend, make_transport
 from .translate import (ASSEMBLYAI_DEFAULT_MODEL, build_native_payload, build_openrouter_body, build_openrouter_options,
                         openrouter_form_fields, parse_assemblyai_response, parse_azure_response,
                         parse_openrouter_response, parse_generation_response)
@@ -36,7 +37,6 @@ def build_backends(cfg: dict, env) -> dict:
     }
 
 
-_LIMITS = httpx.Limits(max_keepalive_connections=10, keepalive_expiry=300)
 _MIME = {"wav": "audio/wav", "mp3": "audio/mpeg", "flac": "audio/flac", "ogg": "audio/ogg",
          "webm": "audio/webm", "m4a": "audio/mp4", "aac": "audio/aac"}
 
@@ -118,6 +118,7 @@ class OpenRouterBackend:
         orc = cfg["openrouter"]
         self.cfg = cfg  # live dict: hot reloads of vocabulary and timeouts apply to the next request
         self.has_key = bool(api_key)
+        self.network = KnownAddressBackend()
         self.client = httpx.AsyncClient(
             base_url=orc["base_url"],
             headers={
@@ -126,9 +127,12 @@ class OpenRouterBackend:
                 "X-OpenRouter-Title": orc["app_title"],
                 "X-Title": orc["app_title"],
             },
-            limits=_LIMITS,
-            transport=transport,
+            limits=LIMITS,
+            transport=transport or make_transport(self.network),
         )
+
+    async def prepare(self) -> None:
+        await self.network.prepare(self.client.base_url.host, self.client.base_url.port or 443)
 
     async def transcribe(self, audio: bytes, fmt: str, route: dict, language: str | None,
                          audio_duration_s: float | None = None, request_cfg: dict | None = None) -> dict:
@@ -200,10 +204,29 @@ class NativeBackend:
     def __init__(self, cfg: dict, keys: dict, transport: httpx.AsyncBaseTransport | None = None):
         self.cfg, self.keys, self.transport = cfg, keys, transport
         self.clients: dict[str, httpx.AsyncClient] = {}
+        self.network = KnownAddressBackend()
+
+    async def prepare(self) -> None:
+        """Build the client and look up the address before the first dictation needs them."""
+        if self._assemblyai_model():
+            url = httpx.URL(self._assemblyai_url())
+            self._client("assemblyai")
+            await self.network.prepare(url.host, url.port or 443)
+
+    def _assemblyai_url(self, cfg: dict | None = None) -> str:
+        return self._settings("assemblyai", cfg).get("base_url", "https://sync.eu.assemblyai.com").rstrip("/")
+
+    def _assemblyai_model(self) -> str | None:
+        """The model of the first active native AssemblyAI route; None if there is none or no key."""
+        for r in self.cfg["routes"].values():
+            if r["backend"] == "native" and r.get("native", {}).get("provider") == "assemblyai":
+                return r["native"].get("model", ASSEMBLYAI_DEFAULT_MODEL) if self.keys.get("assemblyai") else None
+        return None
 
     def _client(self, provider: str) -> httpx.AsyncClient:
         if provider not in self.clients:
-            self.clients[provider] = httpx.AsyncClient(limits=_LIMITS, transport=self.transport)
+            self.clients[provider] = httpx.AsyncClient(
+                limits=LIMITS, transport=self.transport or make_transport(self.network))
         return self.clients[provider]
 
     def _azure_endpoint(self) -> str:
@@ -264,7 +287,6 @@ class NativeBackend:
         key = self.keys.get("assemblyai")
         if not key:
             raise BackendError("ASSEMBLYAI_API_KEY is not set in the proxy's .env file", 500)
-        s = self._settings("assemblyai", cfg)
         model = n.get("model", ASSEMBLYAI_DEFAULT_MODEL)
         if language:
             config.setdefault("language_codes", language)
@@ -272,7 +294,7 @@ class NativeBackend:
         data, latency, _ = await _request(
             self._client("assemblyai"), f"AssemblyAI ({model})", cfg,
             {401: " (check ASSEMBLYAI_API_KEY in .env)", 429: " (rate limited; try again shortly)"},
-            "POST", s.get("base_url", "https://sync.eu.assemblyai.com").rstrip("/") + "/v1/transcribe",
+            "POST", self._assemblyai_url(cfg) + "/v1/transcribe",
             audio_duration_s=audio_duration_s, connection_info=connection_info,
             headers={"Authorization": key, "X-AAI-Model": model},
             files={"audio": (f"audio.{fmt}", audio, _MIME.get(fmt, "application/octet-stream")),
@@ -307,14 +329,12 @@ class NativeBackend:
 
     async def warmup(self) -> None:
         """Pre-open TLS connections (AssemblyAI has a dedicated warm endpoint)."""
-        native = [r["native"] for r in self.cfg["routes"].values()
-                  if r["backend"] == "native" and r.get("native", {}).get("provider") == "assemblyai"]
-        if self.keys.get("assemblyai") and native:
+        model = self._assemblyai_model()
+        if model:
             try:
                 await self._client("assemblyai").get(
-                    self._settings("assemblyai").get("base_url", "https://sync.eu.assemblyai.com").rstrip("/")
-                    + "/v1/warm", headers={"Authorization": self.keys["assemblyai"],
-                                           "X-AAI-Model": native[0].get("model", ASSEMBLYAI_DEFAULT_MODEL)}, timeout=5)
+                    self._assemblyai_url() + "/v1/warm",
+                    headers={"Authorization": self.keys["assemblyai"], "X-AAI-Model": model}, timeout=5)
             except httpx.HTTPError:
                 pass
 
