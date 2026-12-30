@@ -1,5 +1,6 @@
 """Provider backends. Each keeps pooled keep-alive HTTP clients."""
 import asyncio
+import collections
 import copy
 import json
 import math
@@ -7,7 +8,7 @@ import time
 
 import httpx
 
-from .connections import LIMITS, KnownAddressBackend, make_transport
+from .connections import LIMITS, KnownAddressBackend, is_closing, is_worn, make_transport
 from .translate import (ASSEMBLYAI_DEFAULT_MODEL, build_native_payload, build_openrouter_body, build_openrouter_options,
                         openrouter_form_fields, parse_assemblyai_response, parse_azure_response,
                         parse_openrouter_response, parse_generation_response)
@@ -92,6 +93,7 @@ async def _request(client: httpx.AsyncClient, label: str, cfg: dict, hints: dict
         raise BackendError(f"{label} connection error: {type(e).__name__}", 502, repr(e),
                            new_connection=connection_info.get("new_connection")) from e
     latency = (time.perf_counter() - t0) * 1000
+    connection_info["worn"] = is_worn(r)
     detail = f"HTTP {r.status_code} headers={dict(r.headers)} body={r.text}"
     if r.status_code != 200:
         raise BackendError(f"{label} HTTP {r.status_code}: {_error_message(r)}{hints.get(r.status_code, '')}",
@@ -197,6 +199,13 @@ class OpenRouterBackend:
         await self.client.aclose()
 
 
+# Padded warm-up requests that widen a new connection's send window from about 15 KB to about 100 KB, enough for
+# a 12 s clip. Each fits in the initial window, so the widening itself does not lose packets.
+WIDEN_REQUESTS = 12
+WIDEN_BYTES = 7500
+REPLACE_PAUSE_S = 30  # between replacements after dictations, so a lossy network does not cause one each time
+
+
 class NativeBackend:
     """Direct provider APIs. The route's `native:` block names the provider and its options."""
     name = "native"
@@ -205,6 +214,10 @@ class NativeBackend:
         self.cfg, self.keys, self.transport = cfg, keys, transport
         self.clients: dict[str, httpx.AsyncClient] = {}
         self.network = KnownAddressBackend()
+        self._in_flight = collections.Counter()
+        self._retired: list[httpx.AsyncClient] = []
+        self._replacement: asyncio.Task | None = None
+        self._replaced_at = -math.inf
 
     async def prepare(self) -> None:
         """Build the client and look up the address before the first dictation needs them."""
@@ -225,9 +238,11 @@ class NativeBackend:
 
     def _client(self, provider: str) -> httpx.AsyncClient:
         if provider not in self.clients:
-            self.clients[provider] = httpx.AsyncClient(
-                limits=LIMITS, transport=self.transport or make_transport(self.network))
+            self.clients[provider] = self._new_client()
         return self.clients[provider]
+
+    def _new_client(self) -> httpx.AsyncClient:
+        return httpx.AsyncClient(limits=LIMITS, transport=self.transport or make_transport(self.network))
 
     def _azure_endpoint(self) -> str:
         return self.keys.get("azure_endpoint") or (
@@ -290,15 +305,22 @@ class NativeBackend:
         model = n.get("model", ASSEMBLYAI_DEFAULT_MODEL)
         if language:
             config.setdefault("language_codes", language)
-        connection_info = {}
-        data, latency, _ = await _request(
-            self._client("assemblyai"), f"AssemblyAI ({model})", cfg,
-            {401: " (check ASSEMBLYAI_API_KEY in .env)", 429: " (rate limited; try again shortly)"},
-            "POST", self._assemblyai_url(cfg) + "/v1/transcribe",
-            audio_duration_s=audio_duration_s, connection_info=connection_info,
-            headers={"Authorization": key, "X-AAI-Model": model},
-            files={"audio": (f"audio.{fmt}", audio, _MIME.get(fmt, "application/octet-stream")),
-                   "config": (None, json.dumps(config), "application/json")})
+        # "worn" stays True if the request fails, because that closes the connection.
+        client, connection_info = self._client("assemblyai"), {"worn": True}
+        self._in_flight[client] += 1
+        try:
+            data, latency, _ = await _request(
+                client, f"AssemblyAI ({model})", cfg,
+                {401: " (check ASSEMBLYAI_API_KEY in .env)", 429: " (rate limited; try again shortly)"},
+                "POST", self._assemblyai_url(cfg) + "/v1/transcribe",
+                audio_duration_s=audio_duration_s, connection_info=connection_info,
+                headers={"Authorization": key, "X-AAI-Model": model},
+                files={"audio": (f"audio.{fmt}", audio, _MIME.get(fmt, "application/octet-stream")),
+                       "config": (None, json.dumps(config), "application/json")})
+        finally:
+            self._in_flight[client] -= 1
+            if connection_info["worn"]:
+                self._replace_soon()
         out = _parse(parse_assemblyai_response, data, "AssemblyAI", connection_info)
         out.update(new_connection=connection_info.get("new_connection"), provider_latency_ms=latency, provider_model=f"assemblyai/{model}")
         return out
@@ -327,17 +349,73 @@ class NativeBackend:
         out.update(new_connection=connection_info.get("new_connection"), provider_latency_ms=latency, provider_model=f"azure/{model}")
         return out
 
+    async def _warm_request(self, client: httpx.AsyncClient, model: str, padding: int = 0, trace=None) -> httpx.Response:
+        """AssemblyAI's own endpoint for opening a connection early. Not billed."""
+        headers = {"Authorization": self.keys["assemblyai"], "X-AAI-Model": model}
+        if padding:
+            headers["X-Padding"] = "0" * padding
+        return await client.get(self._assemblyai_url() + "/v1/warm", headers=headers, timeout=5,
+                                extensions={"trace": trace} if trace else {})
+
     async def warmup(self) -> None:
-        """Pre-open TLS connections (AssemblyAI has a dedicated warm endpoint)."""
+        """Keep the AssemblyAI connection open, and replace it if it was lost, is closing or has become slow."""
         model = self._assemblyai_model()
-        if model:
-            try:
-                await self._client("assemblyai").get(
-                    self._assemblyai_url() + "/v1/warm",
-                    headers={"Authorization": self.keys["assemblyai"], "X-AAI-Model": model}, timeout=5)
-            except httpx.HTTPError:
-                pass
+        if not model:
+            return
+        opened = False
+
+        async def trace(event, info):
+            nonlocal opened
+            opened = opened or event == "connection.connect_tcp.started"
+
+        try:
+            response = await self._warm_request(self._client("assemblyai"), model, trace=trace)
+            replace = opened or is_worn(response)
+        except httpx.HTTPError:
+            replace = True
+        if replace:
+            await self._replace_connection()
+        await self._close_retired()
+
+    def _replace_soon(self) -> None:
+        """Replace the connection in the background, so the dictation that noticed it does not wait."""
+        if not (self.cfg.get("keep_warm") or {}).get("enabled", True) or not self._assemblyai_model():
+            return
+        if (self._replacement is None or self._replacement.done()) and (
+                time.monotonic() - self._replaced_at >= REPLACE_PAUSE_S):
+            self._replacement = asyncio.create_task(self._replace_connection())
+
+    async def _replace_connection(self) -> None:
+        """Open a second connection, widen its send window, then make it the one dictations use."""
+        model, fresh = self._assemblyai_model(), self._new_client()
+        self._replaced_at = time.monotonic()
+        try:
+            for _ in range(WIDEN_REQUESTS):
+                response = await self._warm_request(fresh, model, WIDEN_BYTES)
+                if response.status_code != 200 or is_closing(response):
+                    return
+            if "assemblyai" in self.clients:
+                self._retired.append(self.clients["assemblyai"])
+            self.clients["assemblyai"] = fresh
+            fresh = None
+        except httpx.HTTPError:
+            pass  # unreachable: keep the current client, which reconnects when it is needed
+        finally:
+            if fresh is not None:
+                await fresh.aclose()
+        await self._close_retired()
+
+    async def _close_retired(self) -> None:
+        """Close replaced clients once their last dictation has finished."""
+        idle = [c for c in self._retired if not self._in_flight[c]]
+        self._retired = [c for c in self._retired if self._in_flight[c]]
+        for c in idle:
+            self._in_flight.pop(c, None)
+            await c.aclose()
 
     async def aclose(self):
-        for c in self.clients.values():
+        if self._replacement is not None:
+            self._replacement.cancel()
+            await asyncio.gather(self._replacement, return_exceptions=True)
+        for c in [*self.clients.values(), *self._retired]:
             await c.aclose()

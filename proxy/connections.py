@@ -1,7 +1,10 @@
-"""Provider connections: remembers the last working address, so a new connection does not wait for DNS."""
+"""Provider connections: a remembered address for new ones, and a check that finds slow or closing ones."""
 import asyncio
+import ctypes
 import functools
 import ssl
+import struct
+import sys
 from urllib.request import getproxies
 
 import httpcore
@@ -10,6 +13,11 @@ import httpx
 # A remembered address answers within one round trip or not at all. After this, look the name up again.
 KNOWN_ADDRESS_TIMEOUT_S = 1.0
 LIMITS = httpx.Limits(max_keepalive_connections=10, keepalive_expiry=300)
+
+# A new connection can send about 15 KB before it has to wait for a round trip. That limit (the congestion window)
+# grows as data is acknowledged, and a lost packet shrinks it for the rest of the connection's life.
+MIN_SEND_WINDOW = 64_000
+_SIO_TCP_INFO = 0xD8000027
 
 
 @functools.lru_cache(maxsize=1)
@@ -93,3 +101,30 @@ class Transport(httpx.AsyncHTTPTransport):
 def make_transport(network: KnownAddressBackend) -> httpx.AsyncBaseTransport | None:
     """None behind a system proxy: httpx then applies the proxy settings, and the proxy does the lookup."""
     return None if {"http", "https", "all"} & getproxies().keys() else Transport(network)
+
+
+def send_window(response: httpx.Response) -> int | None:
+    """Bytes Windows would send on this connection before waiting for an acknowledgement; None if unknown."""
+    stream = response.extensions.get("network_stream")
+    sock = stream.get_extra_info("socket") if stream is not None else None
+    if sock is None or sys.platform != "win32":
+        return None
+    version, info, size = ctypes.c_ulong(0), ctypes.create_string_buffer(256), ctypes.c_ulong()
+    try:
+        failed = ctypes.WinDLL("ws2_32").WSAIoctl(
+            ctypes.c_size_t(sock.fileno()), ctypes.c_ulong(_SIO_TCP_INFO), ctypes.byref(version),
+            ctypes.sizeof(version), info, ctypes.sizeof(info), ctypes.byref(size), None, None)
+    except OSError:
+        return None
+    # TCP_INFO_v0: State, Mss, ConnectionTimeMs, TimestampsEnabled, RttUs, MinRttUs, BytesInFlight, Cwnd
+    return None if failed or size.value < 40 else struct.unpack_from("<IIQB3xIIII", info)[7]
+
+
+def is_closing(response: httpx.Response) -> bool:
+    return response.headers.get("connection", "").lower() == "close"
+
+
+def is_worn(response: httpx.Response) -> bool:
+    """True if the next dictation should not use this connection."""
+    window = send_window(response)
+    return is_closing(response) or (window is not None and window < MIN_SEND_WINDOW)
