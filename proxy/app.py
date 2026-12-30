@@ -180,10 +180,10 @@ def create_app(cfg: dict, backends: dict | None = None, config_path: Path | None
     async def keep_warm():
         """Ping the backends in use only while you're actively dictating, so a pause doesn't cost a reconnect."""
         while True:
-            interval = 120
+            interval = 60
             try:
                 kw = cfg.get("keep_warm") or {}
-                interval = kw.get("interval_s", 120)
+                interval = kw.get("interval_s", 60)
                 await asyncio.sleep(interval)
                 kw = cfg.get("keep_warm") or {}  # a reload may have replaced settings during the sleep
                 if not kw.get("enabled", True) or state.get("last_request") is None:

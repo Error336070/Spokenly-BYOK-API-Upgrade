@@ -195,7 +195,7 @@ These settings only change after a restart: `server.host`, `server.port`, `loggi
 | `timeouts.per_audio_second_s` | `0.15` | with the defaults, a 3 minute clip gets 37 s |
 | `upload.flac` | `true` | re-encode WAV to FLAC before sending |
 | `openrouter.multipart` | `true` | upload a raw file instead of base64 JSON |
-| `keep_warm.enabled` | `true` | ping providers every 120 s for 30 minutes after your last dictation |
+| `keep_warm.enabled` | `true` | ping providers every `keep_warm.interval_s` seconds (60) for 30 minutes after your last dictation. The pings are free. On AssemblyAI they also replace a connection that has become slow or is about to close. |
 | `logging.save_audio` | `false` | keep recordings in `data/clips` |
 | `logging.retention_days` | `7` | age at which recordings, log rows and log files are deleted. `0` keeps them. |
 | `logging.failed_clips_dir` | `data/failed` | where the proxy keeps audio from failed requests |
@@ -324,6 +324,7 @@ When a request fails, Spokenly shows the proxy's error. The proxy never retries 
 proxy/
   app.py          endpoints, request logging, config reload, keep-warm
   backends.py     OpenRouter, AssemblyAI and Azure clients with pooled connections
+  connections.py  provider addresses and connection checks
   priority.py     process priority on Windows
   translate.py    converts requests and responses between OpenAI and provider formats
   audio.py        format detection, WAV details, FLAC encoding

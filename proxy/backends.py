@@ -203,6 +203,9 @@ class OpenRouterBackend:
 # a 12 s clip. Each fits in the initial window, so the widening itself does not lose packets.
 WIDEN_REQUESTS = 12
 WIDEN_BYTES = 7500
+# AssemblyAI closes a connection after 130 s without a request. Pinging no more often than needed matters here: a
+# dictation that arrives during a ping finds the connection busy and has to open another one.
+PING_AFTER_IDLE_S = 45
 REPLACE_PAUSE_S = 30  # between replacements after dictations, so a lossy network does not cause one each time
 
 
@@ -217,7 +220,7 @@ class NativeBackend:
         self._in_flight = collections.Counter()
         self._retired: list[httpx.AsyncClient] = []
         self._replacement: asyncio.Task | None = None
-        self._replaced_at = -math.inf
+        self._replaced_at = self._used_at = -math.inf
 
     async def prepare(self) -> None:
         """Build the client and look up the address before the first dictation needs them."""
@@ -319,6 +322,7 @@ class NativeBackend:
                        "config": (None, json.dumps(config), "application/json")})
         finally:
             self._in_flight[client] -= 1
+            self._used_at = time.monotonic()
             if connection_info["worn"]:
                 self._replace_soon()
         out = _parse(parse_assemblyai_response, data, "AssemblyAI", connection_info)
@@ -359,8 +363,9 @@ class NativeBackend:
 
     async def warmup(self) -> None:
         """Keep the AssemblyAI connection open, and replace it if it was lost, is closing or has become slow."""
+        await self._close_retired()
         model = self._assemblyai_model()
-        if not model:
+        if not model or time.monotonic() - self._used_at < PING_AFTER_IDLE_S:
             return
         opened = False
 
@@ -370,12 +375,12 @@ class NativeBackend:
 
         try:
             response = await self._warm_request(self._client("assemblyai"), model, trace=trace)
+            self._used_at = time.monotonic()
             replace = opened or is_worn(response)
         except httpx.HTTPError:
             replace = True
         if replace:
             await self._replace_connection()
-        await self._close_retired()
 
     def _replace_soon(self) -> None:
         """Replace the connection in the background, so the dictation that noticed it does not wait."""

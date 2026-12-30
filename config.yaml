@@ -12,7 +12,10 @@ default_route: mai-clean
 
 keep_warm:
   enabled: true
-  interval_s: 120          # tiny ping to keep provider connections open (AssemblyAI has a /v1/warm endpoint)
+  # Free requests that keep provider connections open (AssemblyAI has a /v1/warm endpoint). AssemblyAI closes a
+  # connection after 130 s without a request, so keep this at 80 or less; it is pinged after 45 s without one.
+  # Pinging OpenRouter every 15 s did not help: mai-clean took 636 ms at the median, 626 ms without (2026-12-30, 7 runs each).
+  interval_s: 60
   active_window_min: 30    # only while you've dictated within this many minutes; stops when you're away
 
 notifications:

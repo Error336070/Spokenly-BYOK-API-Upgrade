@@ -39,7 +39,8 @@ async def dictate(backend, cfg):
     return await backend.transcribe(b"x", "ogg", cfg["routes"]["assembly"], "en")
 
 
-def test_healthy_connection_is_kept(cfg):
+def test_healthy_connection_is_kept(cfg, monkeypatch):
+    monkeypatch.setattr(backends, "PING_AFTER_IDLE_S", 0)
     provider = Provider()
 
     async def scenario(backend):
@@ -49,6 +50,19 @@ def test_healthy_connection_is_kept(cfg):
         assert backend._replacement is None and backend.clients["assemblyai"] is before
     run(cfg, provider, scenario)
     assert not provider.warmups(padded=True)
+
+
+def test_recently_used_connection_is_not_pinged(cfg):
+    provider = Provider()
+
+    async def scenario(backend):
+        await backend.warmup()
+        await backend.warmup()
+        backend._used_at -= backends.PING_AFTER_IDLE_S
+        await dictate(backend, cfg)
+        await backend.warmup()
+    run(cfg, provider, scenario)
+    assert len(provider.warmups(padded=False)) == 1
 
 
 @pytest.mark.parametrize("window", [20_000, None])
