@@ -9,6 +9,7 @@ import uvicorn
 
 from .app import create_app
 from .config import ROOT, load_config
+from .priority import raise_priority
 
 
 def main():
@@ -40,6 +41,7 @@ def run(handler):
     if sys.stdout is not None:  # pythonw has no console
         logging.getLogger().addHandler(logging.StreamHandler())
     logging.getLogger("httpx").setLevel(logging.WARNING)  # keep-warm pings would flood the log otherwise
+    raise_priority()
     host = cfg["server"]["host"]
     if host not in ("127.0.0.1", "localhost", "::1"):
         raise SystemExit("refusing to bind to a non-loopback address")

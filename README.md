@@ -88,9 +88,9 @@ Add a custom OpenAI-compatible transcription provider in Spokenly with these val
 2. The route in `config.yaml` names the backend and the provider options.
 3. The proxy re-encodes WAV to FLAC in about 10 ms and uploads it as a raw file.
 4. The transcript goes back to Spokenly in the format it asked for. The proxy supports `json`, `text`, `verbose_json`, `srt` and `vtt`.
-5. The proxy logs the request in a worker thread. If the log write fails, Spokenly still gets the transcript. For OpenRouter requests it also fetches OpenRouter's own latency figure in the background, so you can separate model time from network time.
+5. The proxy sends the transcript first and then logs the request in a worker thread, so a slow or failed log write does not affect Spokenly. For OpenRouter requests it also fetches OpenRouter's own latency figure in the background, so you can separate model time from network time.
 
-The request log's `processing_ms` column measures processing before the SQLite write. `stats.py` labels it `pre-log`. Logs from older versions called it `total_latency_ms`; the proxy renames it on startup. Successful transcriptions and handled provider errors also return `Server-Timing`: `db` measures the awaited logging call, and `handler` includes it through response construction. Neither measures delivery to Spokenly. For `verbose_json`, language comes from the provider when available, otherwise the single language sent upstream, including native route overrides. An unknown language or multiple candidate languages stay `null`.
+The request log's `processing_ms` column measures processing before the SQLite write. `stats.py` labels it `pre-log`. Logs from older versions called it `total_latency_ms`; the proxy renames it on startup. Successful transcriptions and handled provider errors also return `Server-Timing`, where `handler` measures the time up to response construction. It includes neither delivery to Spokenly nor the log write, whose duration is in `proxy.log`. For `verbose_json`, language comes from the provider when available, otherwise the single language sent upstream, including native route overrides. An unknown language or multiple candidate languages stay `null`.
 
 ## Benchmarks
 
@@ -195,7 +195,7 @@ These settings only change after a restart: `server.host`, `server.port`, `loggi
 | `timeouts.per_audio_second_s` | `0.15` | with the defaults, a 3 minute clip gets 37 s |
 | `upload.flac` | `true` | re-encode WAV to FLAC before sending |
 | `openrouter.multipart` | `true` | upload a raw file instead of base64 JSON |
-| `keep_warm.enabled` | `true` | ping providers every 120 s for 30 minutes after your last dictation |
+| `keep_warm.enabled` | `true` | ping providers every `keep_warm.interval_s` seconds (60) for 30 minutes after your last dictation. The pings are free. On AssemblyAI they also replace a connection that has become slow or is about to close. |
 | `logging.save_audio` | `false` | keep recordings in `data/clips` |
 | `logging.retention_days` | `7` | age at which recordings, log rows and log files are deleted. `0` keeps them. |
 | `logging.failed_clips_dir` | `data/failed` | where the proxy keeps audio from failed requests |
@@ -284,6 +284,8 @@ Restart the proxy after you change `.env` or the code. The proxy writes its log 
 
 An explicit `stop` writes a task-specific pause marker under `data\watchdog-pauses` before stopping the proxy and any in-flight watchdog task. Scheduled watchdog checks then leave that task stopped, including after a port change. Explicit `start` or `restart` clears its marker. Other task names have independent markers. This pauses watchdog recovery; it does not disable the proxy task's existing logon trigger.
 
+The proxy raises its CPU priority to above normal and its memory priority to normal when it starts. Task Scheduler's default runs tasks at below normal, with low memory and disk priority, and `install-autostart.ps1` now registers the task at normal priority instead. Run it again to update a task from an older version. At the old default, a busy machine could delay a dictation: with four busy processes on the same two cores, the slowest of 50 test requests took 5.1 s in the proxy at below normal and 3.9 ms at above normal.
+
 `install-autostart.ps1 -Watchdog` also registers a second task that calls `/health` every 5 minutes. It only looks at `status`, so a route without a key never triggers a restart. If the proxy task isn't running, the watchdog starts it and waits up to 60 seconds for `/health`. If the task is running but the proxy doesn't answer or reports `degraded`, the watchdog waits for 3 failed checks in a row, which is 15 minutes, then ends and starts the task. It restarts at most once every 30 minutes and shows at most one notification an hour. It keeps its counters in `data\watchdog.json` and logs to `data\watchdog.log`. `uninstall-autostart.ps1` removes both tasks.
 
 The proxy shows a Windows notification in these cases:
@@ -322,6 +324,8 @@ When a request fails, Spokenly shows the proxy's error. The proxy never retries 
 proxy/
   app.py          endpoints, request logging, config reload, keep-warm
   backends.py     OpenRouter, AssemblyAI and Azure clients with pooled connections
+  connections.py  provider addresses and connection checks
+  priority.py     process priority on Windows
   translate.py    converts requests and responses between OpenAI and provider formats
   audio.py        format detection, WAV details, FLAC encoding
   notify.py       Windows notifications

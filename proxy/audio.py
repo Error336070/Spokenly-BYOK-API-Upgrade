@@ -61,9 +61,13 @@ def to_flac(wav: bytes) -> bytes | None:
         return None
 
 
+def needs_encoding(fmt: str, cfg: dict) -> bool:
+    return fmt == "wav" and (cfg.get("upload") or {}).get("flac", True)
+
+
 def prepare_upload(audio: bytes, fmt: str, cfg: dict) -> tuple[bytes, str]:
     """What actually gets sent to the provider: FLAC instead of WAV when upload.flac is on."""
-    if fmt == "wav" and (cfg.get("upload") or {}).get("flac", True):
+    if needs_encoding(fmt, cfg):
         flac = to_flac(audio)
         if flac:
             return flac, "flac"

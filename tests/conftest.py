@@ -6,7 +6,7 @@ import httpx
 import pytest
 import yaml
 
-from proxy import config
+from proxy import config, connections
 from scripts import shootout
 from tests.helpers import SCRIPTS
 
@@ -33,6 +33,10 @@ def isolated_defaults(tmp_path, monkeypatch):
     async def no_async_http(*args, **kwargs):
         no_http()
 
+    async def no_lookup(host, port):
+        raise OSError("no DNS lookups in tests")
+
+    monkeypatch.setattr(connections, "resolve", no_lookup)
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", no_http)
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", no_async_http)
 
